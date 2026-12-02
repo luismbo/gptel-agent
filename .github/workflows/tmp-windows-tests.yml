@@ -17,6 +17,23 @@ jobs:
       shell: bash
       run: |
         emacs -Q --batch --eval '(message "tree=%S find=%S system-type=%S" (executable-find "tree") (executable-find "find") system-type)'
+    - name: Debug MSYS globbing
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        mkdir -p dbg && touch dbg/a.md dbg/b.md
+        cat > dbg.el <<'ELISP'
+        (let ((default-directory (expand-file-name "dbg/")))
+          (dolist (env '(nil "MSYS=noglob" "CYGWIN=noglob"))
+            (let ((process-environment (if env (cons env process-environment) process-environment)))
+              (with-temp-buffer
+                (let ((rc (process-file "find" nil t nil "." "-iname" "*.md")))
+                  (message "env=%S rc=%S out=%S" env rc (buffer-string))))
+              (with-temp-buffer
+                (let ((rc (process-file "C:/Program Files/Git/usr/bin/echo.exe" nil t nil "*.md")))
+                  (message "echo env=%S rc=%S out=%S" env rc (buffer-string)))))))
+        ELISP
+        emacs -Q --batch -l dbg.el
     - name: Install dependencies
       shell: bash
       run: |
