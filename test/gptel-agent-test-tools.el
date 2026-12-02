@@ -207,56 +207,37 @@ Below the size threshold in KB, the file is read as usual."
 
 (defvar gptel-agent-test-glob-backend nil
   "Backend forced by `gptel-agent-test-glob-invoke'.
-nil uses whatever `gptel-agent--glob' picks, `find' forces the find
-branch and `elisp' forces the `directory-files-recursively' fallback.")
+nil uses whatever `gptel-agent--glob-backend' picks; otherwise one of
+`tree', `find' or `elisp'.")
 
 (defun gptel-agent-test-glob-invoke (pattern &optional depth path)
   "Call `gptel-agent--glob' with PATTERN, DEPTH and PATH.
-PATH defaults to `default-directory'.  Depending on
-`gptel-agent-test-glob-backend', stub `executable-find' so that only
-\"find\" resolves, or so that nothing resolves."
-  (let ((path (or path default-directory)))
-    (pcase gptel-agent-test-glob-backend
-      ('find
-       (let ((find-path (executable-find "find" t)))
-         (cl-letf (((symbol-function 'executable-find)
-                    (lambda (command &optional _remote)
-                      (and (string= command "find") find-path))))
-           (gptel-agent--glob pattern path depth))))
-      ('elisp
-       (cl-letf (((symbol-function 'executable-find) #'ignore))
-         (gptel-agent--glob pattern path depth)))
-      (_ (gptel-agent--glob pattern path depth)))))
-
-(defun gptel-agent-test-glob-posix-p ()
-  "Return non-nil if `gptel-agent--glob' may use external programs."
-  (not (memq system-type '(windows-nt ms-dos))))
+PATH defaults to `default-directory'.  Use the backend in
+`gptel-agent-test-glob-backend', if non-nil."
+  (let ((path (or path default-directory))
+        (backend gptel-agent-test-glob-backend))
+    (if backend
+        (cl-letf (((symbol-function 'gptel-agent--glob-backend)
+                   (lambda () backend)))
+          (gptel-agent--glob pattern path depth))
+      (gptel-agent--glob pattern path depth))))
 
 (defmacro gptel-agent-test-deftest-glob (name docstring &rest body)
   "Define ERT tests NAME-tree, NAME-find and NAME-elisp running BODY.
-The tree and find variants skip themselves when the corresponding
-executable is missing or on MS-Windows; the find variant stubs
-`executable-find' to force the find branch of `gptel-agent--glob'
-even when `tree' is installed.  The elisp variant stubs
-`executable-find' so that the `directory-files-recursively' fallback
-is used."
+Each variant forces the corresponding backend of `gptel-agent--glob'.
+The tree and find variants skip themselves when that backend is not
+usable."
   (declare (indent 1) (doc-string 2))
   `(progn
-     (ert-deftest ,(intern (concat (symbol-name name) "-tree")) ()
-       ,docstring
-       (skip-unless (and (gptel-agent-test-glob-posix-p)
-                         (executable-find "tree")))
-       ,@body)
-     (ert-deftest ,(intern (concat (symbol-name name) "-find")) ()
-       ,(concat docstring "  Exercises the `find' branch.")
-       (skip-unless (and (gptel-agent-test-glob-posix-p)
-                         (executable-find "find")))
-       (let ((gptel-agent-test-glob-backend 'find))
-         ,@body))
-     (ert-deftest ,(intern (concat (symbol-name name) "-elisp")) ()
-       ,(concat docstring "  Exercises the Emacs Lisp fallback.")
-       (let ((gptel-agent-test-glob-backend 'elisp))
-         ,@body))))
+     ,@(mapcar
+        (lambda (backend)
+          `(ert-deftest ,(intern (format "%s-%s" name backend)) ()
+             ,(format "%s  Uses the `%s' backend." docstring backend)
+             ,@(unless (eq backend 'elisp)
+                 `((skip-unless (gptel-agent--glob-usable-p ',backend))))
+             (let ((gptel-agent-test-glob-backend ',backend))
+               ,@body)))
+        '(tree find elisp))))
 
 (defun gptel-agent-test-glob-fixture ()
   "Populate `default-directory' with files for glob tests.
@@ -361,7 +342,7 @@ The path argument is rejected before any external program runs."
       (should (string-match-p "Stored in:" result)))))
 
 (ert-deftest gptel-agent-test-glob-branches-agree ()
-  "Test that the tree, find and elisp branches return the same file set."
+  "Test that all usable backends return the same file set."
   (gptel-agent-test-with-temp-dir
     (gptel-agent-test-glob-fixture)
     (let* ((paths
@@ -375,36 +356,63 @@ The path argument is rejected before any external program runs."
                           (split-string result "\n")))
                #'string<)))
            (results
-            (delq nil
-                  (mapcar
-                   (lambda (backend)
-                     (when (or (eq backend 'elisp)
-                               (and (gptel-agent-test-glob-posix-p)
-                                    (executable-find
-                                     (if backend (symbol-name backend) "tree"))))
-                       (let ((gptel-agent-test-glob-backend backend))
-                         (funcall paths
-                                  (gptel-agent-test-glob-invoke "*.txt")))))
-                   '(nil find elisp)))))
+            (mapcar (lambda (backend)
+                      (let ((gptel-agent-test-glob-backend backend))
+                        (funcall paths
+                                 (gptel-agent-test-glob-invoke "*.txt"))))
+                    (cons 'elisp
+                          (seq-filter #'gptel-agent--glob-usable-p
+                                      '(tree find))))))
       (skip-unless (cdr results))
       (dolist (result (cdr results))
         (should (equal (car results) result))))))
 
-(ert-deftest gptel-agent-test-glob-windows-skips-system-tools ()
-  "Test that MS-Windows `tree.com' and `find.exe' are never run.
-On local MS-Windows directories, `gptel-agent--glob' must use the
-Emacs Lisp fallback even when `tree' and `find' are on the PATH."
+(ert-deftest gptel-agent-test-glob-rejects-namesakes ()
+  "Test that programs failing the probe are not used.
+This simulates MS-Windows, where `tree' and `find' resolve to the
+unrelated tree.com and find.exe."
   (gptel-agent-test-with-temp-dir
-    (gptel-agent-test-glob-fixture)
-    (let ((system-type 'windows-nt))
+    (let ((gptel-agent--glob-backends (make-hash-table :test #'equal)))
       (cl-letf (((symbol-function 'executable-find)
                  (lambda (command &optional _remote)
                    (concat "C:/Windows/System32/" command ".exe")))
                 ((symbol-function 'process-file)
-                 (lambda (&rest _) (error "process-file called"))))
-        (let ((result (gptel-agent--glob "*.md" default-directory)))
-          (should (string-match-p (regexp-quote (expand-file-name "b.md"))
-                                  result)))))))
+                 (lambda (&rest _)
+                   (insert "FIND: Parameter format not correct\n")
+                   2)))
+        (should (eq (gptel-agent--glob-backend) 'elisp))))))
+
+(ert-deftest gptel-agent-test-glob-probe-caches-per-host ()
+  "Test that the backend is probed once per host."
+  (gptel-agent-test-with-temp-dir
+    (let ((gptel-agent--glob-backends (make-hash-table :test #'equal))
+          (calls 0))
+      (cl-letf (((symbol-function 'gptel-agent--glob-usable-p)
+                 (lambda (backend) (cl-incf calls) (eq backend 'find))))
+        (should (eq (gptel-agent--glob-backend) 'find))
+        (should (eq (gptel-agent--glob-backend) 'find))
+        (should (= calls 2))))))
+
+(ert-deftest gptel-agent-test-glob-disables-msys-globbing ()
+  "Test that Cygwin/MSYS argument globbing is turned off on MS-Windows."
+  (let ((system-type 'windows-nt)
+        (process-environment (append '("MSYS=winsymlinks:native" "CYGWIN=")
+                                     process-environment))
+        env)
+    (cl-letf (((symbol-function 'process-file)
+               (lambda (&rest _) (setq env process-environment) 0)))
+      (gptel-agent--glob-process-file "find" "*.md"))
+    (should (member "MSYS=winsymlinks:native noglob" env))
+    (should (member "CYGWIN= noglob" env))))
+
+(ert-deftest gptel-agent-test-glob-uses-elisp-without-tools ()
+  "Test that Glob works when neither tree nor find is available."
+  (gptel-agent-test-with-temp-dir
+    (gptel-agent-test-glob-fixture)
+    (let ((gptel-agent--glob-backends (make-hash-table :test #'equal)))
+      (cl-letf (((symbol-function 'executable-find) #'ignore))
+        (should (string-match-p (regexp-quote (expand-file-name "b.md"))
+                                (gptel-agent--glob "*.md")))))))
 
 ;;;; Edit tool
 
